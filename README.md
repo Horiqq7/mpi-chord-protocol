@@ -22,9 +22,8 @@ The execution follows a strict, synchronized pipeline:
 
 The project uses a standard `Makefile` for compilation.
 
-**Compilation:**
+**Compilation and Execution:**
 ```bash
+cd src
 make build
-
-**Execution:**
 mpirun -np <num_nodes> ./tema2
