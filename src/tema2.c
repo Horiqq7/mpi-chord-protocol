@@ -85,6 +85,15 @@ int in_interval(int x, int start, int end) {
     return 1;   // intervalul acoperă tot cercul
 }
 
+// Verifica daca valoarea val se afla in intervalul deschis (stanga, dreapta) pe inel
+int is_strictly_between(int val, int stanga, int dreapta) {
+    if (stanga < dreapta) {
+        return (val > stanga && val < dreapta);
+    }
+    // Cazul in care intervalul trece prin punctul zero al inelului
+    return (val > stanga || val < dreapta);
+}
+
 /************************************************************
  * Construirea mapării rank -> id și id -> rank
  ************************************************************/
@@ -160,7 +169,15 @@ void build_finger_table() {
      *   - inelul este static, deci finger table-ul este static
      *   - este parte OBLIGATORIE a temei
      ******************************************************/
-
+    for (int k = 0; k < M; k++) {
+        // Calculam pozitia de start: (id + 2^k) mod 2^m
+        int pas = 1 << k;
+        int pozitie_start = (self.id + pas) % RING_SIZE;
+        
+        self.finger[k].start = pozitie_start;
+        // Identificam nodul responsabil pentru aceasta pozitie in topologia statica
+        self.finger[k].node = find_successor_simple(pozitie_start);
+    }
 }
 
 /************************************************************
@@ -185,6 +202,15 @@ int closest_preceding_finger(int key) {
      * TODO 2 - de implementat de voi
      ******************************************************/
 
+    for (int i = M - 1; i >= 0; i--) {
+        int nod_candidat = self.finger[i].node;
+
+        // Cautam cel mai indepartat finger care nu depaseste cheia cautata
+        if (is_strictly_between(nod_candidat, self.id, key)) {
+            return nod_candidat;
+        }
+    }
+    // Daca nu gasim un finger adecvat, utilizam succesorul direct
     return self.successor;   // fallback
 }
 
@@ -207,6 +233,31 @@ void handle_lookup_request(LookupMsg *msg) {
     /******************************************************
      * TODO 3 – de implementat de voi
      ******************************************************/
+    // Inregistram nodul curent in istoricul traseului
+    LookupMsg *pachet = msg;
+    if (pachet->path_len < MAX_PATH) {
+        pachet->path[pachet->path_len++] = self.id;
+    }
+    pachet->current_id = self.id;
+
+    // Verificam daca cheia se afla in responsabilitatea succesorului nostru
+    if (in_interval(pachet->key, self.id, self.successor)) {
+        // Am gasit segmentul final; adaugam succesorul (nodul tinta) in cale
+        if (pachet->path_len < MAX_PATH) {
+            pachet->path[pachet->path_len++] = self.successor;
+        }
+
+        // Expediem rezultatul direct catre cel care a initiat cautarea
+        int rank_destinatie = rank_from_id(pachet->initiator_id);
+        MPI_Send(pachet, sizeof(LookupMsg), MPI_BYTE, rank_destinatie, TAG_LOOKUP_REP, MPI_COMM_WORLD);
+    } else {
+        // Rutare logaritmica: determinam urmatorul nod folosind finger table
+        int urmatorul_nod = closest_preceding_finger(pachet->key);
+        int rank_urmator = rank_from_id(urmatorul_nod);
+
+        // Forward catre urmatorul hop pe traseu
+        MPI_Send(pachet, sizeof(LookupMsg), MPI_BYTE, rank_urmator, TAG_LOOKUP_REQ, MPI_COMM_WORLD);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -255,6 +306,16 @@ int main(int argc, char **argv) {
      *       - construiți LookupMsg
      *       - trimiteți un mesaj de tip TAG_LOOKUP_REQ către propriul rank
      ************************************************************/
+    for (int j = 0; j < nr_lookups; j++) {
+        LookupMsg cerere_initiala;
+        cerere_initiala.initiator_id = self.id;
+        cerere_initiala.current_id = self.id;
+        cerere_initiala.key = lookups[j];
+        cerere_initiala.path_len = 0;
+
+        // Trimitem cererea catre noi insine pentru a incepe procesul de rutare
+        MPI_Send(&cerere_initiala, sizeof(LookupMsg), MPI_BYTE, world_rank, TAG_LOOKUP_REQ, MPI_COMM_WORLD);
+    }
 
     free(lookups);
 
@@ -268,6 +329,49 @@ int main(int argc, char **argv) {
      *       - trimiteți TAG_DONE tuturor când ați terminat
      *       - opriți loop-ul doar când primiți DONE de la toate nodurile
      ************************************************************/
+    int lookupuri_finalizate = 0;
+    int noduri_terminate_primite = 0;
+    int a_trimis_finalizare = 0;
+
+    MPI_Status status_comunicare;
+    LookupMsg mesaj_tranzit;
+
+    // Cazul particular: nodul nu are de efectuat nicio cautare
+    if (nr_lookups == 0 && !a_trimis_finalizare) {
+        a_trimis_finalizare = 1;
+        for (int i = 0; i < world_size; i++) {
+            MPI_Send(&mesaj_tranzit, sizeof(LookupMsg), MPI_BYTE, i, TAG_DONE, MPI_COMM_WORLD);
+        }
+    }
+
+    while (noduri_terminate_primite < world_size) {
+        // Receptie mesaj de orice tip
+        MPI_Recv(&mesaj_tranzit, sizeof(LookupMsg), MPI_BYTE, MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM_WORLD, &status_comunicare);
+
+        if (status_comunicare.MPI_TAG == TAG_LOOKUP_REQ) {
+            handle_lookup_request(&mesaj_tranzit);
+        } 
+        else if (status_comunicare.MPI_TAG == TAG_LOOKUP_REP) {
+            // Afisarea rezultatului conform formatului
+            printf("Lookup %d: ", mesaj_tranzit.key);
+            for (int p = 0; p < mesaj_tranzit.path_len; p++) {
+                printf("%d%s", mesaj_tranzit.path[p], (p < mesaj_tranzit.path_len - 1) ? " -> " : "");
+            }
+            printf("\n");
+            lookupuri_finalizate++;
+        } 
+        else if (status_comunicare.MPI_TAG == TAG_DONE) {
+            noduri_terminate_primite++;
+        }
+
+        // Verificam daca am terminat munca proprie pentru a anunta restul sistemului
+        if (!a_trimis_finalizare && lookupuri_finalizate == nr_lookups) {
+            a_trimis_finalizare = 1;
+            for (int r = 0; r < world_size; r++) {
+                MPI_Send(&mesaj_tranzit, sizeof(LookupMsg), MPI_BYTE, r, TAG_DONE, MPI_COMM_WORLD);
+            }
+        }
+    }
 
     MPI_Finalize();
     return 0;
